@@ -5,6 +5,11 @@ uniffi::setup_scaffolding!();
 
 // What follows is an intentionally ridiculous whirlwind tour of how you'd expose a complex API to UniFFI.
 
+#[uniffi::export]
+pub fn yoloswag(msg: String) -> String {
+    format!("YOLOSWAG: {msg}")
+}
+
 #[derive(Debug, PartialEq, uniffi::Enum)]
 pub enum ComputationState {
     /// Initial state with no value computed
