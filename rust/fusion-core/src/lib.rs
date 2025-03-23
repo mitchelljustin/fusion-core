@@ -1,3 +1,5 @@
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -59,8 +61,12 @@ pub enum Error {
     HttpRequest(String),
     #[error("JSON decode error: {0}")]
     JsonDecode(String),
+    #[error("Base64 decode error: {0}")]
+    Base64Decode(String),
     #[error("no mobile session token")]
     NoMobileSessionToken,
+    #[error("missing data: {0}")]
+    MissingData(String),
 }
 
 impl From<sqlite::Error> for Error {
@@ -80,9 +86,17 @@ impl From<serde_json::Error> for Error {
         Self::JsonDecode(error.to_string())
     }
 }
+impl From<base64::DecodeError> for Error {
+    fn from(error: base64::DecodeError) -> Self {
+        Self::Base64Decode(error.to_string())
+    }
+}
 
-pub trait HasId {
+pub trait StoreItem: serde::de::DeserializeOwned + serde::ser::Serialize + Debug {
     fn id(&self) -> &str;
+    fn data(&self) -> Option<&[u8]>;
+    fn take_data_base64(&mut self) -> Option<String>;
+    fn set_data(&mut self, data: Vec<u8>);
 }
 
 pub struct SimpleItemStore<T> {
@@ -112,7 +126,11 @@ struct StoreLoadResponse<T: Debug> {
 pub struct DocumentChunk {
     id: String,
     internal_id: String,
-    data: String,
+    #[serde(rename(deserialize = "data"))]
+    #[serde(skip_serializing)]
+    data_base64: Option<String>,
+    #[serde(skip)]
+    data: Option<Vec<u8>>,
     password: Option<String>,
     is_encrypted: bool,
     filename: String,
@@ -121,9 +139,21 @@ pub struct DocumentChunk {
     r#type: String,
 }
 
-impl HasId for DocumentChunk {
+impl StoreItem for DocumentChunk {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn data(&self) -> Option<&[u8]> {
+        self.data.as_deref()
+    }
+
+    fn take_data_base64(&mut self) -> Option<String> {
+        self.data_base64.take()
+    }
+
+    fn set_data(&mut self, data: Vec<u8>) {
+        self.data = Some(data);
     }
 }
 
@@ -149,16 +179,17 @@ impl ChunkStore {
     }
 }
 
-impl<T> SimpleItemStore<T>
-where
-    T: serde::de::DeserializeOwned + serde::ser::Serialize + HasId + Debug,
-{
+impl<T: StoreItem> SimpleItemStore<T> {
     pub fn new(db_path: &str, endpoint: String) -> Result<Self, Error> {
         let connection = sqlite::Connection::open_thread_safe(db_path)?;
         connection.execute(
             r#"
             BEGIN;
-            CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS items (
+                id TEXT PRIMARY KEY,
+                value JSON,
+                data BLOB NULL
+            );
             COMMIT;
         "#,
         )?;
@@ -184,28 +215,40 @@ where
         Ok(response_body.data)
     }
 
+    pub fn load_from_db(&self, ids: &[String]) -> Result<Vec<T>, Error> {
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let query = format!("SELECT value, data FROM items WHERE id IN ({placeholders})");
+        let mut statement = self.connection.prepare(query)?;
+        for (index, id) in ids.iter().enumerate() {
+            statement.bind((index + 1, id.as_str()))?;
+        }
+        let mut items = Vec::new();
+        for row in statement.into_iter() {
+            let mut row = row?;
+            let mut item: T = serde_json::from_str(row.read("value"))?;
+            let sqlite::Value::Binary(data) = row.take("data") else {
+                return Err(Error::MissingData("load from DB".to_owned()));
+            };
+            item.set_data(data);
+            items.push(item);
+        }
+        Ok(items)
+    }
+
     pub async fn load_by_ids(
         &self,
         ids: Vec<String>,
         should_bypass_cache: bool,
     ) -> Result<HashMap<String, T>, Error> {
         console_log!("LOAD BY IDS: {ids:?}");
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let mut items = HashMap::<String, T>::new();
         if !should_bypass_cache {
-            let query = format!("SELECT value FROM items WHERE id IN ({placeholders})");
-            let mut statement = self.connection.prepare(query)?;
-            for (index, id) in ids.iter().enumerate() {
-                statement.bind((index + 1, id.as_str()))?;
-            }
-            for row in statement.into_iter() {
-                let row = row?;
-                let item = row.read::<&str, _>("value");
-                let item: T = serde_json::from_str(item)?;
-                items.insert(item.id().to_string(), item);
+            let items_from_db = self.load_from_db(&ids)?;
+            for item in items_from_db {
+                items.insert(item.id().to_owned(), item);
             }
             console_log!(
-                "items from cache: {:?}",
+                "items from db: {:?}",
                 items.keys().cloned().collect::<Vec<String>>()
             );
         }
@@ -218,7 +261,7 @@ where
             console_log!("missing these IDs from DB, loading from server: {ids_missing:?}");
             let items_from_server = self.load_from_server_and_upsert(ids_missing).await?;
             for item in items_from_server {
-                items.insert(item.id().to_string(), item);
+                items.insert(item.id().to_owned(), item);
             }
         }
         console_log!(
@@ -229,24 +272,39 @@ where
     }
 
     async fn load_from_server_and_upsert(&self, ids: Vec<String>) -> Result<Vec<T>, Error> {
-        let items_from_server = self.load_from_server(ids).await?;
+        let mut items_from_server = self.load_from_server(ids).await?;
+        for item in &mut items_from_server {
+            let Some(data_base64) = item.take_data_base64() else {
+                return Err(Error::MissingData("load from server".to_owned()));
+            };
+            let data = BASE64_STANDARD.decode(data_base64)?;
+            item.set_data(data);
+        }
         self.upsert_into_cache(&items_from_server)?;
         Ok(items_from_server)
     }
 
     fn upsert_into_cache(&self, items: &[T]) -> Result<(), Error> {
-        let placeholders = items.iter().map(|_| "(?,?)").collect::<Vec<_>>().join(",");
+        let placeholders = items
+            .iter()
+            .map(|_| "(?,?,?)")
+            .collect::<Vec<_>>()
+            .join(",");
         let insert_query = format!(
             r#"
             INSERT INTO items VALUES {placeholders}
-            ON CONFLICT DO UPDATE SET value=excluded.value
+            ON CONFLICT DO UPDATE SET value=excluded.value, data=excluded.data
             "#
         );
         let mut upsert_statement = self.connection.prepare(insert_query)?;
         for (i, item) in items.iter().enumerate() {
-            upsert_statement.bind((i * 2 + 1, item.id()))?;
+            upsert_statement.bind((i * 3 + 1, item.id()))?;
             let item_json = serde_json::to_string(item)?;
-            upsert_statement.bind((i * 2 + 2, item_json.as_str()))?;
+            upsert_statement.bind((i * 3 + 2, item_json.as_str()))?;
+            let Some(data) = item.data() else {
+                return Err(Error::MissingData("insert into DB".to_owned()));
+            };
+            upsert_statement.bind((i * 3 + 3, data))?;
         }
         upsert_statement.next()?;
         Ok(())

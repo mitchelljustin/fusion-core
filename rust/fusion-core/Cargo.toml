@@ -14,6 +14,7 @@ sqlite = { version = "0.36.2" , features = ["default"]}
 reqwest = { version = "0.12.15", features = ["json", "default"] }
 tokio = { version = "1.24.1", features = ["time", "sync"] }
 async-compat = "0.2.4"
+base64 = "0.22.1"
 
 [build-dependencies]
 uniffi = { workspace = true, features = ["build"] }
