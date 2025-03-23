@@ -82,7 +82,7 @@ impl From<serde_json::Error> for Error {
 }
 
 pub trait HasId {
-    fn id(&self) -> i32;
+    fn id(&self) -> &str;
 }
 
 pub struct SimpleItemStore<T> {
@@ -122,8 +122,8 @@ pub struct DocumentChunk {
 }
 
 impl HasId for DocumentChunk {
-    fn id(&self) -> i32 {
-        self.id.parse().unwrap_or(0)
+    fn id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -142,9 +142,9 @@ impl ChunkStore {
 
     pub async fn load_by_ids(
         &self,
-        ids: Vec<i32>,
+        ids: Vec<String>,
         should_bypass_cache: bool,
-    ) -> Result<HashMap<i32, DocumentChunk>, Error> {
+    ) -> Result<HashMap<String, DocumentChunk>, Error> {
         self.store.load_by_ids(ids, should_bypass_cache).await
     }
 }
@@ -158,7 +158,7 @@ where
         connection.execute(
             r#"
             BEGIN;
-            CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, value TEXT);
             COMMIT;
         "#,
         )?;
@@ -170,12 +170,8 @@ where
         })
     }
 
-    pub async fn load_from_server(&self, ids: Vec<i32>) -> Result<Vec<T>, Error> {
-        let ids_query_string = ids
-            .into_iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+    pub async fn load_from_server(&self, ids: Vec<String>) -> Result<Vec<T>, Error> {
+        let ids_query_string = ids.join(",");
         let response = reqwest::Client::new()
             .get(&self.endpoint)
             .query(&[("filter[id]", ids_query_string)])
@@ -190,50 +186,49 @@ where
 
     pub async fn load_by_ids(
         &self,
-        ids: Vec<i32>,
+        ids: Vec<String>,
         should_bypass_cache: bool,
-    ) -> Result<HashMap<i32, T>, Error> {
+    ) -> Result<HashMap<String, T>, Error> {
         console_log!("LOAD BY IDS: {ids:?}");
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let mut items = HashMap::<i32, T>::new();
+        let mut items = HashMap::<String, T>::new();
         if !should_bypass_cache {
-            let query = format!("SELECT * FROM items WHERE id IN ({placeholders})");
+            let query = format!("SELECT value FROM items WHERE id IN ({placeholders})");
             let mut statement = self.connection.prepare(query)?;
-            for (index, &value) in ids.iter().enumerate() {
-                statement.bind((index + 1, value as i64))?;
+            for (index, id) in ids.iter().enumerate() {
+                statement.bind((index + 1, id.as_str()))?;
             }
             for row in statement.into_iter() {
                 let row = row?;
-                let id = row.read::<i64, _>("id");
                 let item = row.read::<&str, _>("value");
-                let item = serde_json::from_str(item)?;
-                items.insert(id as i32, item);
+                let item: T = serde_json::from_str(item)?;
+                items.insert(item.id().to_string(), item);
             }
             console_log!(
                 "items from cache: {:?}",
-                items.keys().cloned().collect::<Vec<i32>>()
+                items.keys().cloned().collect::<Vec<String>>()
             );
         }
-        let ids_missing: Vec<i32> = ids
+        let ids_missing: Vec<String> = ids
             .iter()
+            .filter(|id| !items.contains_key(id.as_str()))
             .cloned()
-            .filter(|id| !items.contains_key(id))
             .collect();
         if !ids_missing.is_empty() {
             console_log!("missing these IDs from DB, loading from server: {ids_missing:?}");
             let items_from_server = self.load_from_server_and_upsert(ids_missing).await?;
             for item in items_from_server {
-                items.insert(item.id(), item);
+                items.insert(item.id().to_string(), item);
             }
         }
         console_log!(
             "returning items: {:?}",
-            items.keys().cloned().collect::<Vec<i32>>()
+            items.keys().cloned().collect::<Vec<String>>()
         );
         Ok(items)
     }
 
-    async fn load_from_server_and_upsert(&self, ids: Vec<i32>) -> Result<Vec<T>, Error> {
+    async fn load_from_server_and_upsert(&self, ids: Vec<String>) -> Result<Vec<T>, Error> {
         let items_from_server = self.load_from_server(ids).await?;
         self.upsert_into_cache(&items_from_server)?;
         Ok(items_from_server)
@@ -249,7 +244,7 @@ where
         );
         let mut upsert_statement = self.connection.prepare(insert_query)?;
         for (i, item) in items.iter().enumerate() {
-            upsert_statement.bind((i * 2 + 1, item.id() as i64))?;
+            upsert_statement.bind((i * 2 + 1, item.id()))?;
             let item_json = serde_json::to_string(item)?;
             upsert_statement.bind((i * 2 + 2, item_json.as_str()))?;
         }
