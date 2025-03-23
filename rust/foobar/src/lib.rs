@@ -1,228 +1,212 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-// You must call this once
+use sqlite::State;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::marker::PhantomData;
+use std::string::ToString;
+
 uniffi::setup_scaffolding!();
 
-// What follows is an intentionally ridiculous whirlwind tour of how you'd expose a complex API to UniFFI.
+static mut LOGGER: Option<Box<dyn Logger>> = None;
 
-#[uniffi::export]
-pub fn yoloswag(msg: String) -> String {
-    format!("YOLOSWAG: {msg}")
-}
-
-#[derive(Debug, PartialEq, uniffi::Enum)]
-pub enum ComputationState {
-    /// Initial state with no value computed
-    Init,
-    Computed {
-        result: ComputationResult,
-    },
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, uniffi::Record)]
-pub struct ComputationResult {
-    pub value: i64,
-    pub computation_time: Duration,
-}
-
-#[derive(Debug, PartialEq, thiserror::Error, uniffi::Error)]
-pub enum ComputationError {
-    #[error("Division by zero is not allowed.")]
-    DivisionByZero,
-    #[error("Result overflowed the numeric type bounds.")]
-    Overflow,
-    #[error("There is no existing computation state, so you cannot perform this operation.")]
-    IllegalComputationWithInitState,
-}
-
-/// A binary operator that performs some mathematical operation with two numbers.
-#[uniffi::export(with_foreign)]
-pub trait BinaryOperator: Send + Sync {
-    fn perform(&self, lhs: i64, rhs: i64) -> Result<i64, ComputationError>;
-}
-
-/// A somewhat silly demonstration of functional core/imperative shell in the form of a calculator with arbitrary operators.
-///
-/// Operations return a new calculator with updated internal state reflecting the computation.
-#[derive(PartialEq, Debug, uniffi::Object)]
-pub struct Calculator {
-    state: ComputationState,
+#[uniffi::export(callback_interface)]
+pub trait Logger {
+    fn log(&self, message: String);
 }
 
 #[uniffi::export]
-impl Calculator {
-    #[uniffi::constructor]
-    pub fn new() -> Self {
-        Self {
-            state: ComputationState::Init,
-        }
+pub fn set_logger(logger: Box<dyn Logger>) {
+    unsafe {
+        LOGGER.replace(logger);
     }
+}
 
-    pub fn last_result(&self) -> Option<ComputationResult> {
-        match self.state {
-            ComputationState::Init => None,
-            ComputationState::Computed { result } => Some(result),
-        }
+
+fn console_log(message: String) {
+    let logger_ref = unsafe { LOGGER.as_ref() };
+    let Some(logger) = logger_ref else {
+        return;
+    };
+    logger.log(message);
+}
+
+macro_rules! console_log {
+    ($($arg:tt)*) => {
+        console_log(format!($($arg)+))
+    };
+}
+
+#[derive(thiserror::Error, uniffi::Error, Debug)]
+pub enum Error {
+    #[error("Sqlite error: {0}")]
+    SqliteError(String),
+    #[error("HTTP request error: {0}")]
+    HttpRequest(String),
+    #[error("JSON decode error: {0}")]
+    JsonDecode(String),
+    #[error("Chunk store not initialized")]
+    ChunkStoreNotInitialized,
+    #[error("Mutex error")]
+    Mutex,
+}
+
+impl From<sqlite::Error> for Error {
+    fn from(error: sqlite::Error) -> Self {
+        Self::SqliteError(error.to_string())
     }
+}
 
-    /// Performs a calculation using the supplied binary operator and operands.
-    pub fn calculate(
-        &self,
-        op: Arc<dyn BinaryOperator>,
-        lhs: i64,
-        rhs: i64,
-    ) -> Result<Calculator, ComputationError> {
-        let start = Instant::now();
-        let value = op.perform(lhs, rhs)?;
-
-        Ok(Calculator {
-            state: ComputationState::Computed {
-                result: ComputationResult {
-                    value,
-                    computation_time: start.elapsed(),
-                },
-            },
-        })
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::HttpRequest(error.to_string())
     }
+}
 
-    /// Performs a calculation using the supplied binary operator, the last computation result, and the supplied operand.
-    ///
-    /// The supplied operand will be the right-hand side in the mathematical operation.
-    pub fn calculate_more(
-        &self,
-        op: Arc<dyn BinaryOperator>,
-        rhs: i64,
-    ) -> Result<Calculator, ComputationError> {
-        let ComputationState::Computed { result } = &self.state else {
-            return Err(ComputationError::IllegalComputationWithInitState);
-        };
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Error::JsonDecode(error.to_string())
+    }
+}
 
-        let start = Instant::now();
-        let value = op.perform(result.value, rhs)?;
+pub trait HasId {
+    fn id(&self) -> i64;
+}
 
-        Ok(Calculator {
-            state: ComputationState::Computed {
-                result: ComputationResult {
-                    value,
-                    computation_time: start.elapsed(),
-                },
-            },
-        })
+pub struct SimpleItemStore<T> {
+    connection: sqlite::ConnectionThreadSafe,
+    endpoint: String,
+    _phantom: PhantomData<T>,
+}
+
+#[derive(Debug, uniffi::Record, serde::Deserialize, serde::Serialize)]
+pub struct DocumentChunk {
+    id: i64,
+    internal_id: String,
+    data: String,
+    password: Option<String>,
+    is_encrypted: bool,
+    chunk_type: String,
+}
+
+impl HasId for DocumentChunk {
+    fn id(&self) -> i64 {
+        self.id
     }
 }
 
 #[derive(uniffi::Object)]
-struct SafeAddition {}
+pub struct ChunkStore {
+    pub store: SimpleItemStore<DocumentChunk>,
+}
 
-// Makes it easy to construct from foreign code
 #[uniffi::export]
-impl SafeAddition {
+impl ChunkStore {
     #[uniffi::constructor]
-    fn new() -> Self {
-        SafeAddition {}
+    pub fn new(db_path: &str, endpoint: String) -> Result<Self, Error> {
+        let store = SimpleItemStore::new(db_path, endpoint)?;
+        Ok(Self { store })
+    }
+
+    pub async fn load_by_ids(&self, ids: Vec<i64>) -> Result<HashMap<i64, DocumentChunk>, Error> {
+        self.store.load_by_ids(ids).await
+    }
+    pub async fn load_from_server(&self, ids: Vec<i64>) -> Result<HashMap<i64, DocumentChunk>, Error> {
+        Ok(self.store.load_from_server(ids).await?.into_iter().map(|item| (item.id, item)).collect()
     }
 }
 
-#[uniffi::export]
-impl BinaryOperator for SafeAddition {
-    fn perform(&self, lhs: i64, rhs: i64) -> Result<i64, ComputationError> {
-        lhs.checked_add(rhs).ok_or(ComputationError::Overflow)
+impl<T> SimpleItemStore<T>
+where
+    T: serde::de::DeserializeOwned + serde::ser::Serialize + HasId + Debug,
+{
+    pub fn new(db_path: &str, endpoint: String) -> Result<Self, Error> {
+        let connection = sqlite::Connection::open_thread_safe(db_path)?;
+        connection.execute(
+            r#"
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT);
+            COMMIT;
+        "#,
+        )?;
+        console_log!("INIT");
+        Ok(Self {
+            connection,
+            endpoint,
+            _phantom: PhantomData,
+        })
     }
-}
 
-#[derive(uniffi::Object)]
-struct SafeDivision {}
-
-// Makes it easy to construct from foreign code
-#[uniffi::export]
-impl SafeDivision {
-    #[uniffi::constructor]
-    fn new() -> Self {
-        SafeDivision {}
+    pub async fn load_from_server(&self, ids: Vec<i64>) -> Result<Vec<T>, Error> {
+        let ids_query_string = ids
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        console_log!("requesting {ids_query_string}");
+        let response = reqwest::Client::new()
+            .get(&self.endpoint)
+            .query(&[("ids", ids_query_string)])
+            .send();
+        console_log!("prepared future");
+        let response = response.await;
+        console_log!("response awaited");
+        let response = response?;
+        console_log!("server response: {}", response.status());
+        let items_from_server: Vec<T> = response.json().await?;
+        console_log!("items from server: {items_from_server:?}");
+        Ok(items_from_server)
     }
-}
 
-#[uniffi::export]
-impl BinaryOperator for SafeDivision {
-    fn perform(&self, lhs: i64, rhs: i64) -> Result<i64, ComputationError> {
-        if rhs == 0 {
-            Err(ComputationError::DivisionByZero)
-        } else {
-            lhs.checked_div(rhs).ok_or(ComputationError::Overflow)
+    pub async fn load_by_ids(&self, ids: Vec<i64>) -> Result<HashMap<i64, T>, Error> {
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        console_log!("LOAD BY IDS: {ids:?}");
+        let mut items = HashMap::<i64, T>::new();
+        {
+            let query = format!("SELECT * FROM items WHERE id IN ({placeholders})");
+            console_log!("query: {query}");
+            let mut statement = self.connection.prepare(query)?;
+            for (index, &value) in ids.iter().enumerate() {
+                statement.bind((index + 1, value))?;
+                console_log!("bound {index} -> {value}");
+            }
+            console_log!("statement ready for action");
+            while let Ok(State::Row) = statement.next() {
+                let id = statement.read::<i64, _>("id")?;
+                let item = statement.read::<String, _>("value")?;
+                let item = serde_json::from_str(&item)?;
+                items.insert(id, item);
+            }
         }
-    }
-}
-
-// Helpers that only exist because the concrete objects above DO NOT have the requisite protocol conformances
-// stated in the glue code. It's easy to extend classes in Swift, but you can't just declare a conformance in Kotlin.
-// So, to keep things easy, we just do this as a compromise.
-
-#[uniffi::export]
-fn safe_addition_operator() -> Arc<dyn BinaryOperator> {
-    Arc::new(SafeAddition::new())
-}
-
-#[uniffi::export]
-fn safe_division_operator() -> Arc<dyn BinaryOperator> {
-    Arc::new(SafeDivision::new())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn addition() {
-        let calc = Calculator::new();
-        let op = Arc::new(SafeAddition {});
-
-        let calc = calc
-            .calculate(op.clone(), 2, 2)
-            .expect("Something went wrong");
-        assert_eq!(calc.last_result().unwrap().value, 4);
-
-        assert_eq!(
-            calc.calculate_more(op.clone(), i64::MAX),
-            Err(ComputationError::Overflow)
+        console_log!(
+            "items from DB: {:?}",
+            items.keys().cloned().collect::<Vec<i64>>()
         );
-        assert_eq!(
-            calc.calculate_more(op, 8)
-                .unwrap()
-                .last_result()
-                .unwrap()
-                .value,
-            12
+        let ids_missing = ids
+            .iter()
+            .cloned()
+            .filter(|id| !items.contains_key(id))
+            .collect();
+        console_log!(
+            "missing these IDs from DB: {ids_missing:?}, requesting {}",
+            self.endpoint
         );
-    }
-
-    #[test]
-    fn division() {
-        let calc = Calculator::new();
-        let op = Arc::new(SafeDivision {});
-
-        let calc = calc
-            .calculate(op.clone(), 2, 2)
-            .expect("Something went wrong");
-        assert_eq!(calc.last_result().unwrap().value, 1);
-
-        assert_eq!(
-            calc.calculate_more(op.clone(), 0),
-            Err(ComputationError::DivisionByZero)
-        );
-        assert_eq!(
-            calc.calculate(op, i64::MIN, -1),
-            Err(ComputationError::Overflow)
-        );
-    }
-
-    #[test]
-    fn compute_more_from_init_state() {
-        let calc = Calculator::new();
-        let op = Arc::new(SafeAddition {});
-
-        assert_eq!(
-            calc.calculate_more(op, 1),
-            Err(ComputationError::IllegalComputationWithInitState)
-        );
+        let items_from_server = self.load_from_server(ids_missing).await?;
+        let placeholders = items_from_server
+            .iter()
+            .map(|_| "(?,?)")
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut insert_statement = self
+            .connection
+            .prepare(format!("INSERT INTO items VALUES ({placeholders})"))?;
+        for (i, item) in items_from_server.iter().enumerate() {
+            let item_json = serde_json::to_string(item)?;
+            insert_statement.bind((i * 2 + 1, item.id()))?;
+            insert_statement.bind((i * 2 + 2, item_json.as_str()))?;
+        }
+        insert_statement.next()?;
+        for item in items_from_server {
+            items.insert(item.id(), item);
+        }
+        Ok(items)
     }
 }
