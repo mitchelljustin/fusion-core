@@ -68,7 +68,7 @@ impl From<serde_json::Error> for Error {
 }
 
 pub trait HasId {
-    fn id(&self) -> i64;
+    fn id(&self) -> i32;
 }
 
 pub struct SimpleItemStore<T> {
@@ -79,7 +79,7 @@ pub struct SimpleItemStore<T> {
 
 #[derive(Debug, uniffi::Record, serde::Deserialize, serde::Serialize)]
 pub struct DocumentChunk {
-    id: i64,
+    id: i32,
     internal_id: String,
     data: String,
     password: Option<String>,
@@ -88,7 +88,7 @@ pub struct DocumentChunk {
 }
 
 impl HasId for DocumentChunk {
-    fn id(&self) -> i64 {
+    fn id(&self) -> i32 {
         self.id
     }
 }
@@ -99,13 +99,6 @@ pub struct ChunkStore {
 }
 
 #[uniffi::export(async_runtime = "tokio")]
-pub async fn swag() {
-    console_log!("BEFORE");
-    tokio::time::sleep(Duration::from_millis(2000)).await;
-    console_log!("AFTER");
-}
-
-#[uniffi::export(async_runtime = "tokio")]
 impl ChunkStore {
     #[uniffi::constructor]
     pub fn new(db_path: &str, endpoint: String) -> Result<Self, Error> {
@@ -113,20 +106,8 @@ impl ChunkStore {
         Ok(Self { store })
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i64>) -> Result<HashMap<i64, DocumentChunk>, Error> {
+    pub async fn load_by_ids(&self, ids: Vec<i32>) -> Result<HashMap<i32, DocumentChunk>, Error> {
         self.store.load_by_ids(ids).await
-    }
-    pub async fn load_from_server(
-        &self,
-        ids: Vec<i64>,
-    ) -> Result<HashMap<i64, DocumentChunk>, Error> {
-        Ok(self
-            .store
-            .load_from_server(ids)
-            .await?
-            .into_iter()
-            .map(|item| (item.id, item))
-            .collect())
     }
 }
 
@@ -151,78 +132,73 @@ where
         })
     }
 
-    pub async fn load_from_server(&self, ids: Vec<i64>) -> Result<Vec<T>, Error> {
+    pub async fn load_from_server(&self, ids: Vec<i32>) -> Result<Vec<T>, Error> {
         let ids_query_string = ids
             .into_iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        console_log!("requesting {ids_query_string}");
         let response = reqwest::Client::new()
             .get(&self.endpoint)
             .query(&[("ids", ids_query_string)])
-            .send();
-        console_log!("prepared future");
-        let response = response.await;
-        console_log!("response awaited");
-        let response = response?;
-        console_log!("server response: {}", response.status());
+            .send()
+            .await?;
         let items_from_server: Vec<T> = response.json().await?;
-        console_log!("items from server: {items_from_server:?}");
         Ok(items_from_server)
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i64>) -> Result<HashMap<i64, T>, Error> {
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    pub async fn load_by_ids(&self, ids: Vec<i32>) -> Result<HashMap<i32, T>, Error> {
         console_log!("LOAD BY IDS: {ids:?}");
-        let mut items = HashMap::<i64, T>::new();
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut items = HashMap::<i32, T>::new();
         {
             let query = format!("SELECT * FROM items WHERE id IN ({placeholders})");
-            console_log!("query: {query}");
             let mut statement = self.connection.prepare(query)?;
             for (index, &value) in ids.iter().enumerate() {
-                statement.bind((index + 1, value))?;
-                console_log!("bound {index} -> {value}");
+                statement.bind((index + 1, value as i64))?;
             }
-            console_log!("statement ready for action");
             while let Ok(State::Row) = statement.next() {
                 let id = statement.read::<i64, _>("id")?;
                 let item = statement.read::<String, _>("value")?;
                 let item = serde_json::from_str(&item)?;
-                items.insert(id, item);
+                items.insert(id as i32, item);
             }
         }
         console_log!(
             "items from DB: {:?}",
-            items.keys().cloned().collect::<Vec<i64>>()
+            items.keys().cloned().collect::<Vec<i32>>()
         );
-        let ids_missing = ids
+        let ids_missing: Vec<i32> = ids
             .iter()
             .cloned()
             .filter(|id| !items.contains_key(id))
             .collect();
+        if !ids_missing.is_empty() {
+            console_log!("missing these IDs from DB, loading from server: {ids_missing:?}");
+            let items_from_server = self.load_from_server(ids_missing).await?;
+            let placeholders = items_from_server
+                .iter()
+                .map(|_| "(?,?)")
+                .collect::<Vec<_>>()
+                .join(",");
+            let insert_query = format!("INSERT INTO items VALUES {placeholders}");
+            let mut insert_statement = self.connection.prepare(insert_query)?;
+            for (i, item) in items_from_server.iter().enumerate() {
+                let id_bind = (i * 2 + 1, item.id() as i64);
+                insert_statement.bind(id_bind)?;
+                let item_json = serde_json::to_string(item)?;
+                let value_bind = (i * 2 + 2, item_json.as_str());
+                insert_statement.bind(value_bind)?;
+            }
+            insert_statement.next()?;
+            for item in items_from_server {
+                items.insert(item.id(), item);
+            }
+        }
         console_log!(
-            "missing these IDs from DB: {ids_missing:?}, requesting {}",
-            self.endpoint
+            "returning items: {:?}",
+            items.keys().cloned().collect::<Vec<i32>>()
         );
-        let items_from_server = self.load_from_server(ids_missing).await?;
-        let placeholders = items_from_server
-            .iter()
-            .map(|_| "(?,?)")
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut insert_statement = self
-            .connection
-            .prepare(format!("INSERT INTO items VALUES ({placeholders})"))?;
-        for (i, item) in items_from_server.iter().enumerate() {
-            let item_json = serde_json::to_string(item)?;
-            insert_statement.bind((i * 2 + 1, item.id()))?;
-            insert_statement.bind((i * 2 + 2, item_json.as_str()))?;
-        }
-        insert_statement.next()?;
-        for item in items_from_server {
-            items.insert(item.id(), item);
-        }
         Ok(items)
     }
 }
