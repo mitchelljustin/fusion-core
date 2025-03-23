@@ -1,7 +1,7 @@
 [workspace]
 
 members = [
-    "foobar",
+    "fusion-core",
     "uniffi-bindgen",
     "uniffi-bindgen-swift",
 ]

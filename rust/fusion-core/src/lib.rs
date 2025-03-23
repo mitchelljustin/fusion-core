@@ -106,8 +106,8 @@ impl ChunkStore {
         Ok(Self { store })
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i32>) -> Result<HashMap<i32, DocumentChunk>, Error> {
-        self.store.load_by_ids(ids).await
+    pub async fn load_by_ids(&self, ids: Vec<i32>, should_bypass_cache: bool) -> Result<HashMap<i32, DocumentChunk>, Error> {
+        self.store.load_by_ids(ids, should_bypass_cache).await
     }
 }
 
@@ -147,11 +147,11 @@ where
         Ok(items_from_server)
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i32>) -> Result<HashMap<i32, T>, Error> {
+    pub async fn load_by_ids(&self, ids: Vec<i32>, should_bypass_cache: bool) -> Result<HashMap<i32, T>, Error> {
         console_log!("LOAD BY IDS: {ids:?}");
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let mut items = HashMap::<i32, T>::new();
-        {
+        if !should_bypass_cache {
             let query = format!("SELECT * FROM items WHERE id IN ({placeholders})");
             let mut statement = self.connection.prepare(query)?;
             for (index, &value) in ids.iter().enumerate() {
@@ -163,11 +163,11 @@ where
                 let item = serde_json::from_str(&item)?;
                 items.insert(id as i32, item);
             }
+            console_log!(
+                "items from cache: {:?}",
+                items.keys().cloned().collect::<Vec<i32>>()
+            );
         }
-        console_log!(
-            "items from DB: {:?}",
-            items.keys().cloned().collect::<Vec<i32>>()
-        );
         let ids_missing: Vec<i32> = ids
             .iter()
             .cloned()
@@ -175,22 +175,7 @@ where
             .collect();
         if !ids_missing.is_empty() {
             console_log!("missing these IDs from DB, loading from server: {ids_missing:?}");
-            let items_from_server = self.load_from_server(ids_missing).await?;
-            let placeholders = items_from_server
-                .iter()
-                .map(|_| "(?,?)")
-                .collect::<Vec<_>>()
-                .join(",");
-            let insert_query = format!("INSERT INTO items VALUES {placeholders}");
-            let mut insert_statement = self.connection.prepare(insert_query)?;
-            for (i, item) in items_from_server.iter().enumerate() {
-                let id_bind = (i * 2 + 1, item.id() as i64);
-                insert_statement.bind(id_bind)?;
-                let item_json = serde_json::to_string(item)?;
-                let value_bind = (i * 2 + 2, item_json.as_str());
-                insert_statement.bind(value_bind)?;
-            }
-            insert_statement.next()?;
+            let items_from_server = self.load_from_server_and_upsert(ids_missing).await?;
             for item in items_from_server {
                 items.insert(item.id(), item);
             }
@@ -200,5 +185,29 @@ where
             items.keys().cloned().collect::<Vec<i32>>()
         );
         Ok(items)
+    }
+
+    async fn load_from_server_and_upsert(&self, ids: Vec<i32>) -> Result<Vec<T>, Error> {
+        let items_from_server = self.load_from_server(ids).await?;
+        self.upsert_into_cache(&items_from_server)?;
+        Ok(items_from_server)
+    }
+
+    fn upsert_into_cache(&self, items: &[T]) -> Result<(), Error> {
+        let placeholders = items.iter().map(|_| "(?,?)").collect::<Vec<_>>().join(",");
+        let insert_query = format!(
+            r#"
+            INSERT INTO items VALUES {placeholders}
+            ON CONFLICT DO UPDATE SET value=excluded.value
+            "#
+        );
+        let mut upsert_statement = self.connection.prepare(insert_query)?;
+        for (i, item) in items.iter().enumerate() {
+            upsert_statement.bind((i * 2 + 1, item.id() as i64))?;
+            let item_json = serde_json::to_string(item)?;
+            upsert_statement.bind((i * 2 + 2, item_json.as_str()))?;
+        }
+        upsert_statement.next()?;
+        Ok(())
     }
 }
