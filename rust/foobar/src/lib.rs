@@ -20,7 +20,6 @@ pub fn set_logger(logger: Box<dyn Logger>) {
     }
 }
 
-
 fn console_log(message: String) {
     let logger_ref = unsafe { LOGGER.as_ref() };
     let Some(logger) = logger_ref else {
@@ -109,8 +108,17 @@ impl ChunkStore {
     pub async fn load_by_ids(&self, ids: Vec<i64>) -> Result<HashMap<i64, DocumentChunk>, Error> {
         self.store.load_by_ids(ids).await
     }
-    pub async fn load_from_server(&self, ids: Vec<i64>) -> Result<HashMap<i64, DocumentChunk>, Error> {
-        Ok(self.store.load_from_server(ids).await?.into_iter().map(|item| (item.id, item)).collect()
+    pub async fn load_from_server(
+        &self,
+        ids: Vec<i64>,
+    ) -> Result<HashMap<i64, DocumentChunk>, Error> {
+        Ok(self
+            .store
+            .load_from_server(ids)
+            .await?
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect())
     }
 }
 
