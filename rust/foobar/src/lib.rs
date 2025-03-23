@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::string::ToString;
+use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
@@ -97,7 +98,14 @@ pub struct ChunkStore {
     pub store: SimpleItemStore<DocumentChunk>,
 }
 
-#[uniffi::export]
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn swag() {
+    console_log!("BEFORE");
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    console_log!("AFTER");
+}
+
+#[uniffi::export(async_runtime = "tokio")]
 impl ChunkStore {
     #[uniffi::constructor]
     pub fn new(db_path: &str, endpoint: String) -> Result<Self, Error> {
