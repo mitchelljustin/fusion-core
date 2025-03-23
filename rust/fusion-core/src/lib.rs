@@ -1,13 +1,13 @@
-use sqlite::State;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::string::ToString;
-use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
 static mut LOGGER: Option<Box<dyn Logger>> = None;
+
+static mut MOBILE_SESSION_TOKEN: Option<String> = None;
 
 #[uniffi::export(callback_interface)]
 pub trait Logger {
@@ -18,6 +18,22 @@ pub trait Logger {
 pub fn set_logger(logger: Box<dyn Logger>) {
     unsafe {
         LOGGER.replace(logger);
+    }
+}
+
+#[uniffi::export]
+pub fn set_mobile_session_token(token: String) {
+    unsafe {
+        MOBILE_SESSION_TOKEN.replace(token);
+    }
+}
+
+fn get_mobile_session_token() -> Result<&'static str, Error> {
+    unsafe {
+        match MOBILE_SESSION_TOKEN.as_ref() {
+            None => Err(Error::NoMobileSessionToken),
+            Some(token) => Ok(token.as_str()),
+        }
     }
 }
 
@@ -43,10 +59,8 @@ pub enum Error {
     HttpRequest(String),
     #[error("JSON decode error: {0}")]
     JsonDecode(String),
-    #[error("Chunk store not initialized")]
-    ChunkStoreNotInitialized,
-    #[error("Mutex error")]
-    Mutex,
+    #[error("no mobile session token")]
+    NoMobileSessionToken,
 }
 
 impl From<sqlite::Error> for Error {
@@ -63,7 +77,7 @@ impl From<reqwest::Error> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
-        Error::JsonDecode(error.to_string())
+        Self::JsonDecode(error.to_string())
     }
 }
 
@@ -77,19 +91,39 @@ pub struct SimpleItemStore<T> {
     _phantom: PhantomData<T>,
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct StoreLoadResponseMetaPage {
+    limit: i32,
+    next_cursor: String,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct StoreLoadResponseMeta {
+    page: StoreLoadResponseMetaPage,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct StoreLoadResponse<T: Debug> {
+    data: Vec<T>,
+    meta: StoreLoadResponseMeta,
+}
+
 #[derive(Debug, uniffi::Record, serde::Deserialize, serde::Serialize)]
 pub struct DocumentChunk {
-    id: i32,
+    id: String,
     internal_id: String,
     data: String,
     password: Option<String>,
     is_encrypted: bool,
-    chunk_type: String,
+    filename: String,
+    html_child_node_count: Option<i32>,
+    word_count: Option<i32>,
+    r#type: String,
 }
 
 impl HasId for DocumentChunk {
     fn id(&self) -> i32 {
-        self.id
+        self.id.parse().unwrap_or(0)
     }
 }
 
@@ -106,7 +140,11 @@ impl ChunkStore {
         Ok(Self { store })
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i32>, should_bypass_cache: bool) -> Result<HashMap<i32, DocumentChunk>, Error> {
+    pub async fn load_by_ids(
+        &self,
+        ids: Vec<i32>,
+        should_bypass_cache: bool,
+    ) -> Result<HashMap<i32, DocumentChunk>, Error> {
         self.store.load_by_ids(ids, should_bypass_cache).await
     }
 }
@@ -140,14 +178,21 @@ where
             .join(",");
         let response = reqwest::Client::new()
             .get(&self.endpoint)
-            .query(&[("ids", ids_query_string)])
+            .query(&[("filter[id]", ids_query_string)])
+            .header("MOBILESESSION", get_mobile_session_token()?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
             .send()
             .await?;
-        let items_from_server: Vec<T> = response.json().await?;
-        Ok(items_from_server)
+        let response_text = response.text().await?;
+        let response_body: StoreLoadResponse<T> = serde_json::from_str(&response_text)?;
+        Ok(response_body.data)
     }
 
-    pub async fn load_by_ids(&self, ids: Vec<i32>, should_bypass_cache: bool) -> Result<HashMap<i32, T>, Error> {
+    pub async fn load_by_ids(
+        &self,
+        ids: Vec<i32>,
+        should_bypass_cache: bool,
+    ) -> Result<HashMap<i32, T>, Error> {
         console_log!("LOAD BY IDS: {ids:?}");
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let mut items = HashMap::<i32, T>::new();
@@ -157,10 +202,11 @@ where
             for (index, &value) in ids.iter().enumerate() {
                 statement.bind((index + 1, value as i64))?;
             }
-            while let Ok(State::Row) = statement.next() {
-                let id = statement.read::<i64, _>("id")?;
-                let item = statement.read::<String, _>("value")?;
-                let item = serde_json::from_str(&item)?;
+            for row in statement.into_iter() {
+                let row = row?;
+                let id = row.read::<i64, _>("id");
+                let item = row.read::<&str, _>("value");
+                let item = serde_json::from_str(item)?;
                 items.insert(id as i32, item);
             }
             console_log!(
