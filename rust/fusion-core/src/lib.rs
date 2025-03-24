@@ -201,7 +201,7 @@ impl<T: StoreItem> SimpleItemStore<T> {
         })
     }
 
-    pub async fn load_from_server(&self, ids: Vec<String>) -> Result<Vec<T>, Error> {
+    async fn load_from_server(&self, ids: Vec<String>) -> Result<StoreLoadResponse<T>, Error> {
         let ids_query_string = ids.join(",");
         let response = reqwest::Client::new()
             .get(&self.endpoint)
@@ -211,8 +211,7 @@ impl<T: StoreItem> SimpleItemStore<T> {
             .send()
             .await?;
         let response_text = response.text().await?;
-        let response_body: StoreLoadResponse<T> = serde_json::from_str(&response_text)?;
-        Ok(response_body.data)
+        Ok(serde_json::from_str(&response_text)?)
     }
 
     pub fn load_from_db(&self, ids: &[String]) -> Result<Vec<T>, Error> {
@@ -272,7 +271,7 @@ impl<T: StoreItem> SimpleItemStore<T> {
     }
 
     async fn load_from_server_and_upsert(&self, ids: Vec<String>) -> Result<Vec<T>, Error> {
-        let mut items_from_server = self.load_from_server(ids).await?;
+        let mut items_from_server = self.load_from_server(ids).await?.data;
         for item in &mut items_from_server {
             let Some(data_base64) = item.take_data_base64() else {
                 return Err(Error::MissingData("load from server".to_owned()));
